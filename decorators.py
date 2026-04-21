@@ -46,6 +46,8 @@ class ValidateParams:
                 
                 if self.return_errors:
                     return None, all_errors
+                
+                return None
             
             return func(*args, **kwargs)
         
@@ -84,6 +86,8 @@ class validate_params:
                 
                 if self.return_errors:
                     return None, all_errors
+                
+                return None
             
             return func(*args, **kwargs)
         

@@ -1,103 +1,347 @@
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union, Pattern
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime, date
 from enum import Enum
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Generic,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Pattern,
+    Protocol,
+    Sequence,
+    Type,
+    TypeVar,
+    Union,
+    cast,
+    runtime_checkable,
+)
 import ipaddress
 
 
+__all__ = [
+    "ValidationError",
+    "ValidationResult",
+    "BaseValidationError",
+    "StrictModeError",
+    "FieldValidationError",
+    "TypeValidationError",
+    "ValueValidationError",
+    "MissingFieldError",
+    "ExtraFieldError",
+    "ValidatorProtocol",
+    "CleanerProtocol",
+    "Validator",
+    "ValidationResult",
+    "TypeValidator",
+    "StringValidator",
+    "NumberValidator",
+    "EmailValidator",
+    "PhoneValidator",
+    "URLValidator",
+    "IPValidator",
+    "EnumValidator",
+    "LengthValidator",
+    "RegexValidator",
+    "ListValidator",
+    "DictValidator",
+    "DataCleaner",
+]
+
+
+T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
+T_contra = TypeVar("T_contra", contravariant=True)
+K = TypeVar("K")
+V = TypeVar("V")
+
+
+@runtime_checkable
+class ValidatorProtocol(Protocol[T_contra]):
+    def validate(self, value: T_contra, field_name: str = "value") -> "ValidationResult": ...
+
+    def __call__(self, value: T_contra, field_name: str = "value") -> "ValidationResult": ...
+
+
+@runtime_checkable
+class CleanerProtocol(Protocol[T_contra, T_co]):
+    def __call__(self, value: T_contra) -> T_co: ...
+
+
+class BaseValidationError(Exception, Generic[T]):
+    def __init__(
+        self,
+        message: str,
+        value: Optional[T] = None,
+        field_name: str = "value",
+        rule: str = "",
+    ):
+        self.message = message
+        self.value = value
+        self.field_name = field_name
+        self.rule = rule
+        super().__init__(self._format_message())
+
+    def _format_message(self) -> str:
+        parts = [f"[{self.field_name}] {self.message}"]
+        if self.value is not None:
+            parts.append(f"(value: {self.value!r})")
+        if self.rule:
+            parts.append(f"(rule: {self.rule})")
+        return " ".join(parts)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "message": self.message,
+            "value": self.value,
+            "field_name": self.field_name,
+            "rule": self.rule,
+            "error_type": self.__class__.__name__,
+        }
+
+    @classmethod
+    def from_validation_error(cls, error: "ValidationError") -> "BaseValidationError[T]":
+        return cls(
+            message=error.message,
+            value=error.value,
+            field_name=error.field,
+            rule=error.rule,
+        )
+
+
+class FieldValidationError(BaseValidationError[T]):
+    pass
+
+
+class TypeValidationError(FieldValidationError[T]):
+    def __init__(
+        self,
+        expected_type: Union[Type[Any], str],
+        actual_type: Union[Type[Any], str],
+        value: Optional[T] = None,
+        field_name: str = "value",
+    ):
+        expected_name = expected_type if isinstance(expected_type, str) else expected_type.__name__
+        actual_name = actual_type if isinstance(actual_type, str) else actual_type.__name__
+        super().__init__(
+            message=f"Expected type {expected_name}, got {actual_name}",
+            value=value,
+            field_name=field_name,
+            rule=f"type({expected_name})",
+        )
+        self.expected_type = expected_type
+        self.actual_type = actual_type
+
+
+class ValueValidationError(FieldValidationError[T]):
+    def __init__(
+        self,
+        message: str,
+        value: Optional[T] = None,
+        field_name: str = "value",
+        rule: str = "",
+    ):
+        super().__init__(
+            message=message,
+            value=value,
+            field_name=field_name,
+            rule=rule,
+        )
+
+
+class MissingFieldError(FieldValidationError[None]):
+    def __init__(self, field_name: str, rule: str = "required"):
+        super().__init__(
+            message="Required field missing",
+            value=None,
+            field_name=field_name,
+            rule=rule,
+        )
+
+
+class ExtraFieldError(FieldValidationError[T]):
+    def __init__(self, field_name: str, value: Optional[T] = None, rule: str = "extra_field"):
+        super().__init__(
+            message="Unexpected field",
+            value=value,
+            field_name=field_name,
+            rule=rule,
+        )
+
+
+class StrictModeError(BaseValidationError[T]):
+    def __init__(self, errors: Union[List["ValidationError"], List[BaseValidationError[Any]]]):
+        self.errors: List[BaseValidationError[Any]] = []
+        
+        for err in errors:
+            if isinstance(err, ValidationError):
+                self.errors.append(BaseValidationError.from_validation_error(err))
+            else:
+                self.errors.append(err)
+        
+        error_messages = [str(e) for e in self.errors]
+        super().__init__(
+            message=f"Validation failed with {len(self.errors)} errors",
+            value=None,
+            field_name="strict_mode",
+            rule="strict_validation",
+        )
+        self._error_messages = error_messages
+
+    def to_dict(self) -> Dict[str, Any]:
+        result = super().to_dict()
+        result["errors"] = [e.to_dict() for e in self.errors]
+        return result
+
+
 @dataclass
-class ValidationError:
+class ValidationError(Generic[T]):
     field: str
     message: str
-    value: Any = None
+    value: Optional[T] = None
     rule: str = ""
     
     def __str__(self) -> str:
         return f"[{self.field}] {self.message} (value: {self.value}, rule: {self.rule})"
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "field": self.field,
+            "message": self.message,
+            "value": self.value,
+            "rule": self.rule,
+        }
+    
+    def to_base_error(self) -> BaseValidationError[T]:
+        return BaseValidationError(
+            message=self.message,
+            value=self.value,
+            field_name=self.field,
+            rule=self.rule,
+        )
 
 
 @dataclass
-class ValidationResult:
+class ValidationResult(Generic[T]):
     is_valid: bool
-    errors: List[ValidationError] = field(default_factory=list)
+    errors: List[ValidationError[Any]] = field(default_factory=list)
     data: Dict[str, Any] = field(default_factory=dict)
+    validated_value: Optional[T] = None
     
     def __bool__(self) -> bool:
         return self.is_valid
     
-    def add_error(self, error: ValidationError) -> None:
+    def add_error(self, error: ValidationError[Any]) -> None:
         self.errors.append(error)
         self.is_valid = False
     
-    def merge(self, other: "ValidationResult") -> "ValidationResult":
+    def merge(self, other: "ValidationResult[Any]") -> "ValidationResult[T]":
         self.errors.extend(other.errors)
         self.is_valid = self.is_valid and other.is_valid
         if other.data:
             self.data.update(other.data)
         return self
+    
+    def to_exception(self) -> Optional[StrictModeError]:
+        if self.is_valid:
+            return None
+        return StrictModeError(self.errors)
+    
+    def raise_if_invalid(self) -> None:
+        if not self.is_valid:
+            raise self.to_exception()
+    
+    def get_error_summary(self) -> Dict[str, List[ValidationError[Any]]]:
+        summary: Dict[str, List[ValidationError[Any]]] = {}
+        for error in self.errors:
+            if error.field not in summary:
+                summary[error.field] = []
+            summary[error.field].append(error)
+        return summary
 
 
-class StrictModeError(Exception):
-    def __init__(self, errors: List[ValidationError]):
-        self.errors = errors
-        super().__init__(f"Validation failed with {len(errors)} errors: "
-                        f"{', '.join(str(e) for e in errors)}")
-
-
-class Validator:
+class Validator(ABC, Generic[T_contra]):
     def __init__(self, strict: bool = False, error_message: Optional[str] = None):
         self.strict = strict
         self.error_message = error_message
     
-    def validate(self, value: Any, field_name: str = "value") -> ValidationResult:
-        raise NotImplementedError("Subclasses must implement validate method")
+    @abstractmethod
+    def validate(self, value: T_contra, field_name: str = "value") -> ValidationResult[Any]: ...
     
-    def __call__(self, value: Any, field_name: str = "value") -> ValidationResult:
+    def __call__(self, value: T_contra, field_name: str = "value") -> ValidationResult[Any]:
         return self.validate(value, field_name)
+    
+    def _create_error(
+        self,
+        message: str,
+        value: Any,
+        field_name: str,
+        rule: str,
+    ) -> ValidationError[Any]:
+        if self.error_message:
+            message = self.error_message
+        return ValidationError(
+            field=field_name,
+            message=message,
+            value=value,
+            rule=rule,
+        )
 
 
-class TypeValidator(Validator):
-    def __init__(self, expected_type: Type, strict: bool = False):
-        super().__init__(strict)
+class TypeValidator(Validator[T_contra], Generic[T_contra]):
+    def __init__(self, expected_type: Type[T_contra], strict: bool = False):
+        super().__init__(strict=strict)
         self.expected_type = expected_type
     
-    def validate(self, value: Any, field_name: str = "value") -> ValidationResult:
-        result = ValidationResult(is_valid=True)
+    def validate(self, value: Any, field_name: str = "value") -> ValidationResult[Any]:
+        result = ValidationResult[Any](is_valid=True)
+        
         if not isinstance(value, self.expected_type):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Expected type {self.expected_type.__name__}, got {type(value).__name__}",
                 value=value,
-                rule=f"type({self.expected_type.__name__})"
+                field_name=field_name,
+                rule=f"type({self.expected_type.__name__})",
             )
             result.add_error(error)
+            
             if self.strict:
                 raise StrictModeError([error])
+        
         return result
 
 
-class StringValidator(Validator):
-    def __init__(self, 
-                 min_length: Optional[int] = None,
-                 max_length: Optional[int] = None,
-                 allow_empty: bool = True,
-                 pattern: Optional[Union[str, Pattern]] = None,
-                 strict: bool = False):
-        super().__init__(strict)
+class StringValidator(Validator[str]):
+    def __init__(
+        self,
+        min_length: Optional[int] = None,
+        max_length: Optional[int] = None,
+        allow_empty: bool = True,
+        pattern: Optional[Union[str, Pattern[str]]] = None,
+        strict: bool = False,
+    ):
+        super().__init__(strict=strict)
         self.min_length = min_length
         self.max_length = max_length
         self.allow_empty = allow_empty
-        self.pattern = re.compile(pattern) if isinstance(pattern, str) else pattern
+        self.pattern: Optional[Pattern[str]] = (
+            re.compile(pattern) if isinstance(pattern, str) else pattern
+        )
     
-    def validate(self, value: Any, field_name: str = "value") -> ValidationResult:
-        result = ValidationResult(is_valid=True)
+    def validate(self, value: Any, field_name: str = "value") -> ValidationResult[Any]:
+        result = ValidationResult[Any](is_valid=True)
         
         if not isinstance(value, str):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Expected string, got {type(value).__name__}",
                 value=value,
-                rule="type(str)"
+                field_name=field_name,
+                rule="type(str)",
             )
             result.add_error(error)
             if self.strict:
@@ -105,44 +349,44 @@ class StringValidator(Validator):
             return result
         
         if not self.allow_empty and value.strip() == "":
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message="String cannot be empty",
                 value=value,
-                rule="not_empty"
+                field_name=field_name,
+                rule="not_empty",
             )
             result.add_error(error)
             if self.strict:
                 raise StrictModeError([error])
         
         if self.min_length is not None and len(value) < self.min_length:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"String length must be at least {self.min_length}, got {len(value)}",
                 value=value,
-                rule=f"min_length({self.min_length})"
+                field_name=field_name,
+                rule=f"min_length({self.min_length})",
             )
             result.add_error(error)
             if self.strict:
                 raise StrictModeError([error])
         
         if self.max_length is not None and len(value) > self.max_length:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"String length must be at most {self.max_length}, got {len(value)}",
                 value=value,
-                rule=f"max_length({self.max_length})"
+                field_name=field_name,
+                rule=f"max_length({self.max_length})",
             )
             result.add_error(error)
             if self.strict:
                 raise StrictModeError([error])
         
         if self.pattern is not None and not self.pattern.match(value):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"String does not match pattern: {self.pattern.pattern}",
                 value=value,
-                rule=f"pattern({self.pattern.pattern})"
+                field_name=field_name,
+                rule=f"pattern({self.pattern.pattern})",
             )
             result.add_error(error)
             if self.strict:
@@ -151,28 +395,30 @@ class StringValidator(Validator):
         return result
 
 
-class NumberValidator(Validator):
-    def __init__(self,
-                 min_value: Optional[Union[int, float]] = None,
-                 max_value: Optional[Union[int, float]] = None,
-                 allow_negative: bool = True,
-                 allow_zero: bool = True,
-                 strict: bool = False):
-        super().__init__(strict)
+class NumberValidator(Validator[Union[int, float]]):
+    def __init__(
+        self,
+        min_value: Optional[Union[int, float]] = None,
+        max_value: Optional[Union[int, float]] = None,
+        allow_negative: bool = True,
+        allow_zero: bool = True,
+        strict: bool = False,
+    ):
+        super().__init__(strict=strict)
         self.min_value = min_value
         self.max_value = max_value
         self.allow_negative = allow_negative
         self.allow_zero = allow_zero
     
-    def validate(self, value: Any, field_name: str = "value") -> ValidationResult:
-        result = ValidationResult(is_valid=True)
+    def validate(self, value: Any, field_name: str = "value") -> ValidationResult[Any]:
+        result = ValidationResult[Any](is_valid=True)
         
         if not isinstance(value, (int, float)) or isinstance(value, bool):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Expected number (int/float), got {type(value).__name__}",
                 value=value,
-                rule="type(number)"
+                field_name=field_name,
+                rule="type(number)",
             )
             result.add_error(error)
             if self.strict:
@@ -180,44 +426,44 @@ class NumberValidator(Validator):
             return result
         
         if not self.allow_negative and value < 0:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message="Value cannot be negative",
                 value=value,
-                rule="positive"
+                field_name=field_name,
+                rule="positive",
             )
             result.add_error(error)
             if self.strict:
                 raise StrictModeError([error])
         
         if not self.allow_zero and value == 0:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message="Value cannot be zero",
                 value=value,
-                rule="non_zero"
+                field_name=field_name,
+                rule="non_zero",
             )
             result.add_error(error)
             if self.strict:
                 raise StrictModeError([error])
         
         if self.min_value is not None and value < self.min_value:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Value must be at least {self.min_value}, got {value}",
                 value=value,
-                rule=f"min({self.min_value})"
+                field_name=field_name,
+                rule=f"min({self.min_value})",
             )
             result.add_error(error)
             if self.strict:
                 raise StrictModeError([error])
         
         if self.max_value is not None and value > self.max_value:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Value must be at most {self.max_value}, got {value}",
                 value=value,
-                rule=f"max({self.max_value})"
+                field_name=field_name,
+                rule=f"max({self.max_value})",
             )
             result.add_error(error)
             if self.strict:
@@ -227,18 +473,18 @@ class NumberValidator(Validator):
 
 
 class EmailValidator(StringValidator):
-    EMAIL_PATTERN = re.compile(
-        r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+    EMAIL_PATTERN: Pattern[str] = re.compile(
+        r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
     )
     
     def __init__(self, strict: bool = False):
         super().__init__(
             pattern=self.EMAIL_PATTERN,
             allow_empty=False,
-            strict=strict
+            strict=strict,
         )
     
-    def validate(self, value: Any, field_name: str = "email") -> ValidationResult:
+    def validate(self, value: Any, field_name: str = "email") -> ValidationResult[Any]:
         result = super().validate(value, field_name)
         for error in result.errors:
             if error.rule.startswith("pattern"):
@@ -248,64 +494,72 @@ class EmailValidator(StringValidator):
 
 
 class PhoneValidator(StringValidator):
-    PHONE_PATTERNS = [
-        re.compile(r'^1[3-9]\d{9}$'),
-        re.compile(r'^\+861[3-9]\d{9}$'),
-        re.compile(r'^\d{3}-\d{8}$'),
-        re.compile(r'^\d{4}-\d{7,8}$'),
+    PHONE_PATTERNS: List[Pattern[str]] = [
+        re.compile(r"^1[3-9]\d{9}$"),
+        re.compile(r"^\+861[3-9]\d{9}$"),
+        re.compile(r"^\d{3}-\d{8}$"),
+        re.compile(r"^\d{4}-\d{7,8}$"),
     ]
     
     def __init__(self, strict: bool = False):
         super().__init__(allow_empty=False, strict=strict)
     
-    def validate(self, value: Any, field_name: str = "phone") -> ValidationResult:
+    def validate(self, value: Any, field_name: str = "phone") -> ValidationResult[Any]:
         result = super().validate(value, field_name)
         if not result.is_valid:
             return result
         
-        value_str = str(value).strip().replace(" ", "").replace("-", "")
-        if value_str.startswith("+86"):
-            value_str = value_str[3:]
-        elif value_str.startswith("86"):
-            value_str = value_str[2:]
+        value_str = str(value).strip()
         
-        if not re.match(r'^1[3-9]\d{9}$', value_str):
-            error = ValidationError(
-                field=field_name,
-                message="Invalid phone number format",
-                value=value,
-                rule="phone"
-            )
-            result.add_error(error)
-            if self.strict:
-                raise StrictModeError([error])
+        for pattern in self.PHONE_PATTERNS:
+            if pattern.match(value_str):
+                return result
+        
+        normalized = value_str.replace(" ", "").replace("-", "")
+        if normalized.startswith("+86"):
+            normalized = normalized[3:]
+        elif normalized.startswith("86"):
+            normalized = normalized[2:]
+        
+        if re.match(r"^1[3-9]\d{9}$", normalized):
+            return result
+        
+        error = self._create_error(
+            message="Invalid phone number format",
+            value=value,
+            field_name=field_name,
+            rule="phone",
+        )
+        result.add_error(error)
+        if self.strict:
+            raise StrictModeError([error])
         
         return result
 
 
-class URLValidator(Validator):
-    URL_PATTERN = re.compile(
-        r'^(https?|ftp):\/\/'
-        r'(?:(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:[A-Z]{2,6}\.?|[A-Z0-9-]{2,}\.?)|'
-        r'localhost|'
-        r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})'
-        r'(?::\d+)?'
-        r'(?:\/?|[\/?]\S+)$',
-        re.IGNORECASE
+class URLValidator(Validator[str]):
+    URL_PATTERN: Pattern[str] = re.compile(
+        r"^(https?|ftp):\/\/"
+        r"(?:(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:[A-Z]{2,6}\.?|[A-Z0-9-]{2,}\.?)|"
+        r"localhost|"
+        r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})"
+        r"(?::\d+)?"
+        r"(?:\/?|[\/?]\S+)$",
+        re.IGNORECASE,
     )
     
     def __init__(self, strict: bool = False):
-        super().__init__(strict)
+        super().__init__(strict=strict)
     
-    def validate(self, value: Any, field_name: str = "url") -> ValidationResult:
-        result = ValidationResult(is_valid=True)
+    def validate(self, value: Any, field_name: str = "url") -> ValidationResult[Any]:
+        result = ValidationResult[Any](is_valid=True)
         
         if not isinstance(value, str):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Expected string for URL, got {type(value).__name__}",
                 value=value,
-                rule="type(str)"
+                field_name=field_name,
+                rule="type(str)",
             )
             result.add_error(error)
             if self.strict:
@@ -313,11 +567,11 @@ class URLValidator(Validator):
             return result
         
         if not self.URL_PATTERN.match(value):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message="Invalid URL format",
                 value=value,
-                rule="url"
+                field_name=field_name,
+                rule="url",
             )
             result.add_error(error)
             if self.strict:
@@ -326,20 +580,20 @@ class URLValidator(Validator):
         return result
 
 
-class IPValidator(Validator):
+class IPValidator(Validator[str]):
     def __init__(self, ip_version: Optional[int] = None, strict: bool = False):
-        super().__init__(strict)
+        super().__init__(strict=strict)
         self.ip_version = ip_version
     
-    def validate(self, value: Any, field_name: str = "ip") -> ValidationResult:
-        result = ValidationResult(is_valid=True)
+    def validate(self, value: Any, field_name: str = "ip") -> ValidationResult[Any]:
+        result = ValidationResult[Any](is_valid=True)
         
         if not isinstance(value, str):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Expected string for IP, got {type(value).__name__}",
                 value=value,
-                rule="type(str)"
+                field_name=field_name,
+                rule="type(str)",
             )
             result.add_error(error)
             if self.strict:
@@ -349,21 +603,21 @@ class IPValidator(Validator):
         try:
             ip = ipaddress.ip_address(value)
             if self.ip_version is not None and ip.version != self.ip_version:
-                error = ValidationError(
-                    field=field_name,
+                error = self._create_error(
                     message=f"Expected IPv{self.ip_version}, got IPv{ip.version}",
                     value=value,
-                    rule=f"ipv{self.ip_version}"
+                    field_name=field_name,
+                    rule=f"ipv{self.ip_version}",
                 )
                 result.add_error(error)
                 if self.strict:
                     raise StrictModeError([error])
         except ValueError:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message="Invalid IP address format",
                 value=value,
-                rule="ip"
+                field_name=field_name,
+                rule="ip",
             )
             result.add_error(error)
             if self.strict:
@@ -372,24 +626,24 @@ class IPValidator(Validator):
         return result
 
 
-class EnumValidator(Validator):
+class EnumValidator(Validator[Any]):
     def __init__(self, enum_class: Type[Enum], strict: bool = False):
-        super().__init__(strict)
+        super().__init__(strict=strict)
         self.enum_class = enum_class
-        self.valid_values = [e.value for e in enum_class]
+        self.valid_values: List[Any] = [e.value for e in enum_class]
     
-    def validate(self, value: Any, field_name: str = "value") -> ValidationResult:
-        result = ValidationResult(is_valid=True)
+    def validate(self, value: Any, field_name: str = "value") -> ValidationResult[Any]:
+        result = ValidationResult[Any](is_valid=True)
         
         if isinstance(value, self.enum_class):
             return result
         
         if value not in self.valid_values:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Value must be one of {self.valid_values}, got {value}",
                 value=value,
-                rule=f"enum({self.enum_class.__name__})"
+                field_name=field_name,
+                rule=f"enum({self.enum_class.__name__})",
             )
             result.add_error(error)
             if self.strict:
@@ -398,28 +652,30 @@ class EnumValidator(Validator):
         return result
 
 
-class LengthValidator(Validator):
-    def __init__(self,
-                 min_length: Optional[int] = None,
-                 max_length: Optional[int] = None,
-                 exact_length: Optional[int] = None,
-                 strict: bool = False):
-        super().__init__(strict)
+class LengthValidator(Validator[Sequence[Any]]):
+    def __init__(
+        self,
+        min_length: Optional[int] = None,
+        max_length: Optional[int] = None,
+        exact_length: Optional[int] = None,
+        strict: bool = False,
+    ):
+        super().__init__(strict=strict)
         self.min_length = min_length
         self.max_length = max_length
         self.exact_length = exact_length
     
-    def validate(self, value: Any, field_name: str = "value") -> ValidationResult:
-        result = ValidationResult(is_valid=True)
+    def validate(self, value: Any, field_name: str = "value") -> ValidationResult[Any]:
+        result = ValidationResult[Any](is_valid=True)
         
         try:
             length = len(value)
         except TypeError:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Cannot get length of type {type(value).__name__}",
                 value=value,
-                rule="length"
+                field_name=field_name,
+                rule="length",
             )
             result.add_error(error)
             if self.strict:
@@ -427,33 +683,33 @@ class LengthValidator(Validator):
             return result
         
         if self.exact_length is not None and length != self.exact_length:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Length must be exactly {self.exact_length}, got {length}",
                 value=value,
-                rule=f"exact_length({self.exact_length})"
+                field_name=field_name,
+                rule=f"exact_length({self.exact_length})",
             )
             result.add_error(error)
             if self.strict:
                 raise StrictModeError([error])
         
         if self.min_length is not None and length < self.min_length:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Length must be at least {self.min_length}, got {length}",
                 value=value,
-                rule=f"min_length({self.min_length})"
+                field_name=field_name,
+                rule=f"min_length({self.min_length})",
             )
             result.add_error(error)
             if self.strict:
                 raise StrictModeError([error])
         
         if self.max_length is not None and length > self.max_length:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Length must be at most {self.max_length}, got {length}",
                 value=value,
-                rule=f"max_length({self.max_length})"
+                field_name=field_name,
+                rule=f"max_length({self.max_length})",
             )
             result.add_error(error)
             if self.strict:
@@ -462,23 +718,27 @@ class LengthValidator(Validator):
         return result
 
 
-class RegexValidator(Validator):
-    def __init__(self,
-                 pattern: Union[str, Pattern],
-                 flags: int = 0,
-                 strict: bool = False):
-        super().__init__(strict)
-        self.pattern = re.compile(pattern, flags) if isinstance(pattern, str) else pattern
+class RegexValidator(Validator[str]):
+    def __init__(
+        self,
+        pattern: Union[str, Pattern[str]],
+        flags: int = 0,
+        strict: bool = False,
+    ):
+        super().__init__(strict=strict)
+        self.pattern: Pattern[str] = (
+            re.compile(pattern, flags) if isinstance(pattern, str) else pattern
+        )
     
-    def validate(self, value: Any, field_name: str = "value") -> ValidationResult:
-        result = ValidationResult(is_valid=True)
+    def validate(self, value: Any, field_name: str = "value") -> ValidationResult[Any]:
+        result = ValidationResult[Any](is_valid=True)
         
         if not isinstance(value, str):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Expected string for regex match, got {type(value).__name__}",
                 value=value,
-                rule="type(str)"
+                field_name=field_name,
+                rule="type(str)",
             )
             result.add_error(error)
             if self.strict:
@@ -486,11 +746,11 @@ class RegexValidator(Validator):
             return result
         
         if not self.pattern.match(value):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Value does not match pattern: {self.pattern.pattern}",
                 value=value,
-                rule=f"regex({self.pattern.pattern})"
+                field_name=field_name,
+                rule=f"regex({self.pattern.pattern})",
             )
             result.add_error(error)
             if self.strict:
@@ -499,26 +759,28 @@ class RegexValidator(Validator):
         return result
 
 
-class ListValidator(Validator):
-    def __init__(self,
-                 item_validator: Optional[Validator] = None,
-                 min_length: Optional[int] = None,
-                 max_length: Optional[int] = None,
-                 strict: bool = False):
-        super().__init__(strict)
+class ListValidator(Validator[List[T]], Generic[T]):
+    def __init__(
+        self,
+        item_validator: Optional[Validator[T]] = None,
+        min_length: Optional[int] = None,
+        max_length: Optional[int] = None,
+        strict: bool = False,
+    ):
+        super().__init__(strict=strict)
         self.item_validator = item_validator
         self.min_length = min_length
         self.max_length = max_length
     
-    def validate(self, value: Any, field_name: str = "value") -> ValidationResult:
-        result = ValidationResult(is_valid=True)
+    def validate(self, value: Any, field_name: str = "value") -> ValidationResult[Any]:
+        result = ValidationResult[Any](is_valid=True)
         
         if not isinstance(value, list):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Expected list, got {type(value).__name__}",
                 value=value,
-                rule="type(list)"
+                field_name=field_name,
+                rule="type(list)",
             )
             result.add_error(error)
             if self.strict:
@@ -526,22 +788,22 @@ class ListValidator(Validator):
             return result
         
         if self.min_length is not None and len(value) < self.min_length:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"List must have at least {self.min_length} items, got {len(value)}",
                 value=value,
-                rule=f"min_length({self.min_length})"
+                field_name=field_name,
+                rule=f"min_length({self.min_length})",
             )
             result.add_error(error)
             if self.strict:
                 raise StrictModeError([error])
         
         if self.max_length is not None and len(value) > self.max_length:
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"List must have at most {self.max_length} items, got {len(value)}",
                 value=value,
-                rule=f"max_length({self.max_length})"
+                field_name=field_name,
+                rule=f"max_length({self.max_length})",
             )
             result.add_error(error)
             if self.strict:
@@ -559,27 +821,29 @@ class ListValidator(Validator):
         return result
 
 
-class DictValidator(Validator):
-    def __init__(self,
-                 field_validators: Dict[str, Validator],
-                 allow_extra: bool = True,
-                 required_fields: Optional[List[str]] = None,
-                 strict: bool = False):
-        super().__init__(strict)
+class DictValidator(Validator[Dict[K, V]], Generic[K, V]):
+    def __init__(
+        self,
+        field_validators: Dict[str, Validator[Any]],
+        allow_extra: bool = True,
+        required_fields: Optional[List[str]] = None,
+        strict: bool = False,
+    ):
+        super().__init__(strict=strict)
         self.field_validators = field_validators
         self.allow_extra = allow_extra
         self.required_fields = required_fields or list(field_validators.keys())
     
-    def validate(self, value: Any, field_name: str = "value") -> ValidationResult:
-        result = ValidationResult(is_valid=True)
-        validated_data = {}
+    def validate(self, value: Any, field_name: str = "value") -> ValidationResult[Any]:
+        result = ValidationResult[Any](is_valid=True)
+        validated_data: Dict[str, Any] = {}
         
         if not isinstance(value, dict):
-            error = ValidationError(
-                field=field_name,
+            error = self._create_error(
                 message=f"Expected dict, got {type(value).__name__}",
                 value=value,
-                rule="type(dict)"
+                field_name=field_name,
+                rule="type(dict)",
             )
             result.add_error(error)
             if self.strict:
@@ -588,11 +852,11 @@ class DictValidator(Validator):
         
         for req_field in self.required_fields:
             if req_field not in value:
-                error = ValidationError(
-                    field=req_field,
+                error = self._create_error(
                     message="Required field missing",
                     value=None,
-                    rule="required"
+                    field_name=req_field,
+                    rule="required",
                 )
                 result.add_error(error)
                 if self.strict:
@@ -601,11 +865,11 @@ class DictValidator(Validator):
         if not self.allow_extra:
             for key in value.keys():
                 if key not in self.field_validators:
-                    error = ValidationError(
-                        field=key,
+                    error = self._create_error(
                         message="Unexpected field",
                         value=value.get(key),
-                        rule="extra_field"
+                        field_name=cast(str, key),
+                        rule="extra_field",
                     )
                     result.add_error(error)
                     if self.strict:
@@ -613,7 +877,11 @@ class DictValidator(Validator):
         
         for field_name_val, validator in self.field_validators.items():
             if field_name_val in value:
-                nested_field = f"{field_name}.{field_name_val}" if field_name != "value" else field_name_val
+                nested_field = (
+                    f"{field_name}.{field_name_val}"
+                    if field_name != "value"
+                    else field_name_val
+                )
                 field_result = validator.validate(value[field_name_val], nested_field)
                 if field_result.is_valid:
                     validated_data[field_name_val] = value[field_name_val]
@@ -627,13 +895,16 @@ class DictValidator(Validator):
 
 class DataCleaner:
     @staticmethod
-    def strip_whitespace(value: Any) -> Any:
+    def strip_whitespace(value: T) -> T:
         if isinstance(value, str):
-            return value.strip()
+            return cast(T, value.strip())
         if isinstance(value, list):
-            return [DataCleaner.strip_whitespace(item) for item in value]
+            return cast(T, [DataCleaner.strip_whitespace(item) for item in value])
         if isinstance(value, dict):
-            return {k: DataCleaner.strip_whitespace(v) for k, v in value.items()}
+            return cast(
+                T,
+                {k: DataCleaner.strip_whitespace(v) for k, v in value.items()},
+            )
         return value
     
     @staticmethod
@@ -676,8 +947,12 @@ class DataCleaner:
         return default
     
     @staticmethod
-    def apply_default(value: Any, default: Any) -> Any:
-        if value is None or value == "" or (isinstance(value, str) and value.strip() == ""):
+    def apply_default(value: Any, default: T) -> Union[Any, T]:
+        if (
+            value is None
+            or value == ""
+            or (isinstance(value, str) and value.strip() == "")
+        ):
             return default
         return value
     
@@ -714,13 +989,13 @@ class DataCleaner:
         return id_card
     
     @staticmethod
-    def clean(data: Any, rules: Dict[str, List[Callable]]) -> Any:
-        if isinstance(data, dict):
-            result = {}
-            for key, value in data.items():
-                if key in rules:
-                    for rule in rules[key]:
-                        value = rule(value)
-                result[key] = value
-            return result
-        return data
+    def clean(
+        data: Dict[str, Any], rules: Dict[str, List[CleanerProtocol[Any, Any]]]
+    ) -> Dict[str, Any]:
+        result: Dict[str, Any] = {}
+        for key, value in data.items():
+            if key in rules:
+                for rule in rules[key]:
+                    value = rule(value)
+            result[key] = value
+        return result

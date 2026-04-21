@@ -2,15 +2,26 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, date
 from enum import Enum
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 import json
 
 from validators import (
     Validator, ValidationResult, ValidationError, StrictModeError,
+    ValidatorProtocol, CleanerProtocol,
     TypeValidator, StringValidator, NumberValidator,
     EmailValidator, PhoneValidator, URLValidator, IPValidator,
     EnumValidator, LengthValidator, RegexValidator,
-    ListValidator, DictValidator, DataCleaner
+    ListValidator, DictValidator, DataCleaner,
+    BaseValidationError, TypeValidationError, ValueValidationError,
+    MissingFieldError, ExtraFieldError
+)
+
+from serializers import SerializerProtocol
+
+from registry import (
+    registry, register_validator, get_validator, list_validators,
+    ValidatorRegistry, ValidatorFactory,
+    ValidatorNotFoundError, ValidatorAlreadyRegisteredError
 )
 
 from decorators import (
@@ -773,7 +784,7 @@ def demo_contexts() -> None:
         
         print(f"\n      错误树结构:")
         error_tree = root_ctx.get_error_tree()
-        print(json.dumps(error_tree, indent=2, ensure_ascii=False))
+        print(json.dumps(error_tree.to_dict(), indent=2, ensure_ascii=False))
 
 
 def demo_iterators() -> None:
@@ -812,9 +823,9 @@ def demo_iterators() -> None:
                 print(f"        - 错误: {err}")
     
     print(f"\n    最终统计:")
-    print(f"      总数: {iterator.stats['total']}")
-    print(f"      通过: {iterator.stats['valid']}")
-    print(f"      失败: {iterator.stats['invalid']}")
+    print(f"      总数: {iterator.stats.total}")
+    print(f"      通过: {iterator.stats.valid}")
+    print(f"      失败: {iterator.stats.invalid}")
     print(f"      进度: {iterator.progress:.1f}%")
     
     print_subsection("6.2 分批处理 (process_batch)")
@@ -997,6 +1008,427 @@ def demo_iterators() -> None:
         status = "✓" if r.is_valid else "✗"
         print(f"        {status} 索引{r.index}: {r.item}")
     print("        ...")
+
+
+def demo_protocol_and_type_safety() -> None:
+    print_section("八、Protocol 接口与类型安全演示")
+
+    print_subsection("8.1 ValidatorProtocol - 结构子类型 (Structural Subtyping)")
+
+    print("    ValidatorProtocol 定义了校验器接口:")
+    print("      - validate(value, field_name) -> ValidationResult")
+    print("      - __call__(value, field_name) -> ValidationResult")
+    print()
+
+    print("    验证内置校验器实现了 ValidatorProtocol:")
+    email_validator = EmailValidator()
+    number_validator = NumberValidator(min_value=0)
+
+    print(f"      EmailValidator 是 ValidatorProtocol 实例: {isinstance(email_validator, ValidatorProtocol)}")
+    print(f"      NumberValidator 是 ValidatorProtocol 实例: {isinstance(number_validator, ValidatorProtocol)}")
+    print()
+
+    print("    自定义类实现 ValidatorProtocol (无需继承):")
+
+    class CustomUsernameValidator:
+        def validate(self, value: str, field_name: str = "value") -> ValidationResult:
+            if not isinstance(value, str):
+                return ValidationResult(
+                    is_valid=False,
+                    errors=[ValidationError(
+                        field=field_name,
+                        message="必须是字符串类型",
+                        value=value,
+                        rule="type"
+                    )]
+                )
+            if len(value) < 3:
+                return ValidationResult(
+                    is_valid=False,
+                    errors=[ValidationError(
+                        field=field_name,
+                        message="长度至少3个字符",
+                        value=value,
+                        rule="min_length"
+                    )]
+                )
+            return ValidationResult(is_valid=True, validated_value=value)
+
+        def __call__(self, value: str, field_name: str = "value") -> ValidationResult:
+            return self.validate(value, field_name)
+
+    custom_validator = CustomUsernameValidator()
+    print(f"      CustomUsernameValidator 是 ValidatorProtocol 实例: {isinstance(custom_validator, ValidatorProtocol)}")
+
+    print("\n    使用 Protocol 类型注解的函数:")
+
+    def check_value(validator: ValidatorProtocol[str], value: str, field_name: str = "value") -> str:
+        result = validator.validate(value, field_name)
+        if result.is_valid:
+            return f"✓ 校验通过: {value}"
+        return f"✗ 校验失败: {[e.message for e in result.errors]}"
+
+    test_values = ["valid_user", "ab", 123]
+    for val in test_values:
+        result = check_value(custom_validator, str(val) if isinstance(val, int) else val)
+        print(f"      {repr(val)} -> {result}")
+
+    print_subsection("8.2 CleanerProtocol - 清洗器接口")
+
+    print("    CleanerProtocol 定义了数据清洗器接口:")
+    print("      - __call__(value) -> transformed_value")
+    print()
+
+    print("    验证 DataCleaner 方法实现了 CleanerProtocol:")
+    print(f"      DataCleaner.strip_whitespace 是 CleanerProtocol 实例: {isinstance(DataCleaner.strip_whitespace, CleanerProtocol)}")
+    print()
+
+    print("    定义带泛型类型注解的清洗器:")
+
+    def safe_to_int(value: Any, default: int = 0) -> int:
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            return default
+
+    int_cleaner: CleanerProtocol[Any, int] = lambda x: safe_to_int(x, 0)
+    print(f"      int_cleaner 是 CleanerProtocol 实例: {isinstance(int_cleaner, CleanerProtocol)}")
+    print(f"      int_cleaner('42') = {int_cleaner('42')}")
+    print(f"      int_cleaner('invalid') = {int_cleaner('invalid')}")
+
+    print_subsection("8.3 SerializerProtocol - 序列化器接口")
+
+    print("    SerializerProtocol 定义了序列化器接口:")
+    print("      - serialize(value) -> serialized_form")
+    print("      - deserialize(value) -> original_form")
+    print()
+
+    print("    验证内置序列化器实现了 SerializerProtocol:")
+    dt_serializer = DateTimeSerializer("%Y-%m-%d %H:%M:%S")
+    print(f"      DateTimeSerializer 是 SerializerProtocol 实例: {isinstance(dt_serializer, SerializerProtocol)}")
+
+    print("\n    自定义序列化器实现 SerializerProtocol:")
+
+    class PriceSerializer:
+        def serialize(self, value: float) -> str:
+            return f"${value:.2f}"
+
+        def deserialize(self, value: str) -> float:
+            cleaned = value.replace("$", "").replace(",", "")
+            return float(cleaned)
+
+    price_serializer = PriceSerializer()
+    print(f"      PriceSerializer 是 SerializerProtocol 实例: {isinstance(price_serializer, SerializerProtocol)}")
+
+    original = 99.99
+    serialized = price_serializer.serialize(original)
+    deserialized = price_serializer.deserialize(serialized)
+    print(f"      原始值: {original}")
+    print(f"      序列化: {serialized}")
+    print(f"      反序列化: {deserialized}")
+
+    print_subsection("8.4 统一异常体系")
+
+    print("    异常继承结构:")
+    print("      BaseValidationError")
+    print("        ├── TypeValidationError")
+    print("        ├── ValueValidationError")
+    print("        ├── MissingFieldError")
+    print("        ├── ExtraFieldError")
+    print("        └── StrictModeError")
+    print()
+
+    print("    使用 isinstance 进行异常捕获:")
+
+    try:
+        raise TypeValidationError(expected_type=str, actual_type=int, value=42, field_name="username")
+    except BaseValidationError as e:
+        print(f"      捕获到 BaseValidationError: {e.message}")
+        print(f"      详细信息: {e.to_dict()}")
+
+    print("\n    继承自定义异常:")
+
+    class PasswordStrengthError(ValueValidationError):
+        def __init__(self, value: str, field_name: str = "password"):
+            super().__init__(
+                message="密码强度不足，需要包含大小写字母和数字",
+                value=value,
+                field_name=field_name,
+                rule="password_strength"
+            )
+            self.min_length = 8
+            self.require_uppercase = True
+            self.require_lowercase = True
+            self.require_digit = True
+
+    try:
+        raise PasswordStrengthError(value="weak", field_name="password")
+    except ValueValidationError as e:
+        print(f"      捕获到 ValueValidationError: {e.message}")
+        print(f"      rule: {e.rule}")
+
+    print_subsection("8.5 插件式注册器 (ValidatorRegistry)")
+
+    print("    全局注册器已内置校验器:")
+    all_validators = list_validators()
+    print(f"      总数: {len(all_validators)}")
+    print(f"      名称: {sorted(all_validators)}")
+    print()
+
+    print("    按分类查看:")
+    basic = list_validators(category="basic")
+    format_category = list_validators(category="format")
+    collection = list_validators(category="collection")
+    print(f"      basic: {sorted(basic)}")
+    print(f"      format: {sorted(format_category)}")
+    print(f"      collection: {sorted(collection)}")
+    print()
+
+    print("    使用注册器创建校验器:")
+    email_v = registry.create("email")
+    result = email_v.validate("test@example.com")
+    print(f"      registry.create('email') 结果: {'✓ 通过' if result.is_valid else '✗ 失败'}")
+
+    number_v = registry.create("number", min_value=0, max_value=100)
+    print(f"      registry.create('number', min_value=0, max_value=100)")
+    print(f"        validate(50): {'✓ 通过' if number_v.validate(50).is_valid else '✗ 失败'}")
+    print(f"        validate(150): {'✓ 通过' if number_v.validate(150).is_valid else '✗ 失败'}")
+
+    print("\n    注册自定义校验器:")
+
+    class PasswordStrengthValidator(Validator[str]):
+        def __init__(self, min_length: int = 8, strict: bool = False):
+            super().__init__(strict=strict)
+            self.min_length = min_length
+
+        def validate(self, value: str, field_name: str = "password") -> ValidationResult:
+            errors = []
+            if not isinstance(value, str):
+                errors.append(ValidationError(
+                    field=field_name,
+                    message="密码必须是字符串",
+                    value=value,
+                    rule="type"
+                ))
+                return ValidationResult(is_valid=False, errors=errors)
+
+            if len(value) < self.min_length:
+                errors.append(ValidationError(
+                    field=field_name,
+                    message=f"密码长度至少 {self.min_length} 个字符",
+                    value=value,
+                    rule="min_length"
+                ))
+            if not any(c.isupper() for c in value):
+                errors.append(ValidationError(
+                    field=field_name,
+                    message="密码需要包含大写字母",
+                    value=value,
+                    rule="uppercase"
+                ))
+            if not any(c.islower() for c in value):
+                errors.append(ValidationError(
+                    field=field_name,
+                    message="密码需要包含小写字母",
+                    value=value,
+                    rule="lowercase"
+                ))
+            if not any(c.isdigit() for c in value):
+                errors.append(ValidationError(
+                    field=field_name,
+                    message="密码需要包含数字",
+                    value=value,
+                    rule="digit"
+                ))
+
+            return ValidationResult(
+                is_valid=len(errors) == 0,
+                errors=errors,
+                validated_value=value if len(errors) == 0 else None
+            )
+
+    registry.register(
+        name="password_strength",
+        validator=PasswordStrengthValidator,
+        description="密码强度校验器",
+        category="security",
+        tags=["password", "security", "validation"]
+    )
+    print("      已注册 'password_strength' 校验器")
+
+    pwd_validator = registry.create("password_strength", min_length=8)
+    test_passwords = ["weak", "StrongPass1", "NoDigits", "nodigits123"]
+    for pwd in test_passwords:
+        result = pwd_validator.validate(pwd)
+        status = "✓ 通过" if result.is_valid else "✗ 失败"
+        print(f"      {pwd!r:15} -> {status}")
+        if not result.is_valid:
+            for err in result.errors:
+                print(f"          - {err.message}")
+
+    print("\n    使用装饰器注册校验器:")
+
+    @register_validator(
+        name="hex_color",
+        description="十六进制颜色码校验器",
+        category="format",
+        tags=["color", "format", "hex"]
+    )
+    class HexColorValidator(Validator[str]):
+        def validate(self, value: str, field_name: str = "value") -> ValidationResult:
+            if not isinstance(value, str):
+                return ValidationResult(
+                    is_valid=False,
+                    errors=[ValidationError(
+                        field=field_name,
+                        message="颜色码必须是字符串",
+                        value=value,
+                        rule="type"
+                    )]
+                )
+            import re
+            pattern = r'^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$'
+            if not re.match(pattern, value):
+                return ValidationResult(
+                    is_valid=False,
+                    errors=[ValidationError(
+                        field=field_name,
+                        message="无效的十六进制颜色码",
+                        value=value,
+                        rule="hex_color"
+                    )]
+                )
+            return ValidationResult(is_valid=True, validated_value=value)
+
+    print("      已使用装饰器注册 'hex_color' 校验器")
+
+    color_validator = registry.create("hex_color")
+    test_colors = ["#FF5733", "#fff", "#invalid", "123456"]
+    for color in test_colors:
+        result = color_validator.validate(color)
+        status = "✓ 通过" if result.is_valid else "✗ 失败"
+        print(f"      {color!r:12} -> {status}")
+
+    print("\n    使用 ValidatorFactory 创建带默认参数的校验器:")
+
+    positive_number_factory = ValidatorFactory(
+        NumberValidator,
+        default_kwargs={"min_value": 0, "allow_negative": False}
+    )
+
+    registry.register(
+        name="positive_number",
+        validator=positive_number_factory,
+        description="非负数字校验器",
+        category="basic",
+        tags=["number", "positive"]
+    )
+
+    positive_v = registry.create("positive_number")
+    test_numbers = [0, 100, -5, 3.14]
+    for num in test_numbers:
+        result = positive_v.validate(num)
+        status = "✓ 通过" if result.is_valid else "✗ 失败"
+        print(f"      {num!r:8} -> {status}")
+
+    print("\n    注销校验器:")
+    registry.unregister("password_strength")
+    registry.unregister("hex_color")
+    registry.unregister("positive_number")
+    print("      已注销自定义校验器")
+
+    print_subsection("8.6 泛型类型注解示例")
+
+    print("    ValidationResult 泛型:")
+    result_str: ValidationResult[str] = ValidationResult(
+        is_valid=True,
+        validated_value="test_value"
+    )
+    print(f"      result_str.validated_value: {result_str.validated_value!r}")
+    print(f"      result_str.is_valid: {result_str.is_valid}")
+
+    print("\n    BatchValidationResult 泛型:")
+    batch_result: BatchValidationResult[Dict[str, Any]] = BatchValidationResult(
+        index=0,
+        item={"name": "张三", "age": 25},
+        result=ValidationResult(is_valid=True)
+    )
+    print(f"      batch_result.item['name']: {batch_result.item['name']!r}")
+
+    print("\n    Validator 基类泛型:")
+    str_validator: Validator[str] = StringValidator(min_length=2)
+    result = str_validator("hello")
+    print(f"      Validator[str] 校验 'hello': {'✓ 通过' if result.is_valid else '✗ 失败'}")
+
+    print_subsection("8.7 完整类型安全流程示例")
+
+    print("    演示完整的类型安全数据处理流程:")
+    print("    " + "-" * 50)
+
+    @dataclass
+    class UserRegistration:
+        username: str
+        email: str
+        age: int
+        password: str
+
+    print("\n    步骤1: 定义带类型注解的校验器字典:")
+
+    registration_validators: Dict[str, ValidatorProtocol[Any]] = {
+        "username": StringValidator(min_length=3, max_length=20),
+        "email": EmailValidator(),
+        "age": NumberValidator(min_value=18, max_value=120),
+        "password": registry.create("password_strength", min_length=8)
+            if "password_strength" in registry
+            else StringValidator(min_length=8)
+    }
+
+    print("      校验器字典类型: Dict[str, ValidatorProtocol[Any]]")
+
+    print("\n    步骤2: 定义带类型注解的清洗规则:")
+
+    clean_rules: Dict[str, List[CleanerProtocol[Any, Any]]] = {
+        "username": [DataCleaner.strip_whitespace],
+        "email": [DataCleaner.strip_whitespace],
+        "age": [lambda x: DataCleaner.to_int(x, 0)],
+    }
+
+    print("      清洗规则类型: Dict[str, List[CleanerProtocol[Any, Any]]]")
+
+    print("\n    步骤3: 处理用户输入数据:")
+
+    raw_data = {
+        "username": "  john_doe  ",
+        "email": "  john@example.com  ",
+        "age": "25",
+        "password": "StrongPass123"
+    }
+
+    print(f"      原始数据: {raw_data}")
+
+    cleaned_data = DataCleaner.clean(raw_data, clean_rules)
+    print(f"      清洗后: {cleaned_data}")
+
+    print("\n    步骤4: 验证清洗后的数据:")
+
+    dict_validator = DictValidator(
+        field_validators=registration_validators,
+        required_fields=["username", "email", "age", "password"]
+    )
+
+    result = dict_validator.validate(cleaned_data)
+
+    if result.is_valid:
+        print("      ✓ 所有验证通过!")
+        user = UserRegistration(**cleaned_data)
+        print(f"      创建用户对象: {user}")
+    else:
+        print("      ✗ 验证失败:")
+        for err in result.errors:
+            print(f"        - {err.field}: {err.message}")
+
+    if "password_strength" in registry:
+        registry.unregister("password_strength")
 
 
 def demo_advanced_features() -> None:
@@ -1205,16 +1637,18 @@ def main() -> None:
     demo_contexts()
     demo_iterators()
     demo_advanced_features()
+    demo_protocol_and_type_safety()
     
     print("\n" + "=" * 80)
     print("  演示完成!")
     print("=" * 80)
     print("\n  模块结构:")
-    print("    - validators.py: 核心校验器")
+    print("    - validators.py: 核心校验器 (含 Protocol 接口)")
     print("    - decorators.py: 装饰器")
-    print("    - serializers.py: 序列化与反序列化")
+    print("    - serializers.py: 序列化与反序列化 (含 Protocol 接口)")
     print("    - contexts.py: 上下文管理器")
     print("    - iterators.py: 迭代器与生成器")
+    print("    - registry.py: 插件式注册器")
     print("    - demo.py: 本演示程序")
 
 
